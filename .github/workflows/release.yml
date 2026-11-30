@@ -1,0 +1,106 @@
+name: Release
+
+# Pushing a tag like v1.2.0 builds the Flatpak bundle and publishes a GitHub
+# release with it. Release notes come from that version's <release> entry in
+# the metainfo file.
+#
+# Can also be run by hand (Actions → Release → Run workflow):
+#   - no tag: just build; the bundle is kept as a workflow artifact
+#   - tag of an existing release: rebuild it and replace its .flatpak
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to rebuild and attach to its release (leave empty to only build)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  APP_ID: io.github.sqrg.SimpleUvcViewer
+  BUNDLE: simple-uvc-viewer.flatpak
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG || github.ref }}
+
+      - name: Check version numbers match the tag
+        if: env.TAG != ''
+        run: |
+          version="${TAG#v}"
+          grep -q "__version__ = \"$version\"" simple_uvc_viewer/__init__.py \
+            || { echo "::error::__version__ in simple_uvc_viewer/__init__.py is not $version"; exit 1; }
+          grep -q "<release version=\"$version\"" "data/$APP_ID.metainfo.xml" \
+            || { echo "::error::data/$APP_ID.metainfo.xml has no <release version=\"$version\"> entry"; exit 1; }
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: ${{ env.APP_ID }}.yml
+          bundle: ${{ env.BUNDLE }}
+          cache-key: flatpak-builder-${{ github.sha }}
+          upload-artifact: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak
+          path: ${{ env.BUNDLE }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: (github.ref_type == 'tag' || inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: flatpak
+
+      - name: Write release notes from metainfo
+        run: |
+          python3 - "${TAG#v}" "data/$APP_ID.metainfo.xml" > notes.md <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          version, path = sys.argv[1], sys.argv[2]
+          release = next(r for r in ET.parse(path).getroot().iter("release")
+                         if r.get("version") == version)
+          text = lambda el: " ".join("".join(el.itertext()).split())
+          lines = []
+          description = release.find("description")
+          for el in description if description is not None else []:
+              if el.tag == "p":
+                  lines += [text(el), ""]
+              elif el.tag in ("ul", "ol"):
+                  lines += [f"- {text(li)}" for li in el] + [""]
+          lines += ["### Install", "", "```sh",
+                    "flatpak install --user simple-uvc-viewer.flatpak", "```"]
+          print("\n".join(lines))
+          EOF
+          cat notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$BUNDLE" --clobber
+          else
+            gh release create "$TAG" "$BUNDLE" --title "$TAG" --notes-file notes.md --verify-tag
+          fi

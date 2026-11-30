@@ -88,6 +88,23 @@ Or run directly on the host (needs `python3-gobject`, GTK 4 and `gstreamer1-plug
 ./bin/simple-uvc-viewer
 ```
 
+## Releasing
+
+Releases are built by GitHub Actions ([release.yml](.github/workflows/release.yml)):
+
+1. Bump `__version__` in `simple_uvc_viewer/__init__.py` and add a `<release>` entry
+   (with a `<description>`) to `data/io.github.sqrg.SimpleUvcViewer.metainfo.xml`.
+2. Commit, then tag and push:
+   ```sh
+   git tag v1.2.0
+   git push origin main v1.2.0
+   ```
+
+The workflow checks that both version numbers match the tag, builds the Flatpak bundle,
+and publishes a release with `simple-uvc-viewer.flatpak` attached and notes taken from
+the metainfo entry. Running it by hand from the Actions tab builds without releasing,
+or rebuilds an existing release's bundle if you give it the tag.
+
 ## Layout
 
 - `simple_uvc_viewer/devices.py` – device & mode discovery (GStreamer device providers)
