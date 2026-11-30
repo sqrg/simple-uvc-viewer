@@ -9,6 +9,7 @@ as a texture, so they render inside our own window.
 
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from gi.repository import Gst
@@ -20,7 +21,7 @@ class CaptureError(Exception):
     pass
 
 
-def _make_sink() -> tuple[Gst.Element, object]:
+def _make_sink() -> tuple[Gst.Element, object, bool]:
     paintable_sink = Gst.ElementFactory.make("gtk4paintablesink", None)
     if paintable_sink is None:
         raise CaptureError(
@@ -36,7 +37,7 @@ def _make_sink() -> tuple[Gst.Element, object]:
     glsinkbin = Gst.ElementFactory.make("glsinkbin", None) if has_gl else None
     if glsinkbin is not None:
         glsinkbin.set_property("sink", paintable_sink)
-        return glsinkbin, paintable
+        return glsinkbin, paintable, True
 
     # No GL: convert on the CPU. Works, but costs CPU at high resolutions.
     bin_ = Gst.Bin.new("cpu-sink")
@@ -45,13 +46,19 @@ def _make_sink() -> tuple[Gst.Element, object]:
     bin_.add(paintable_sink)
     convert.link(paintable_sink)
     bin_.add_pad(Gst.GhostPad.new("sink", convert.get_static_pad("sink")))
-    return bin_, paintable
+    return bin_, paintable, False
 
 
 class Capture:
+    """One run of the pipeline. Also keeps the counters used for stats and stall detection."""
+
     def __init__(self, device: VideoDevice, mode: Mode, on_error: Callable[[str], None]):
         self._on_error = on_error
         self.mode = mode
+        self.frames = 0          # frames handed to GTK
+        self.dropped = 0         # frames dropped by the leaky queue (sink too slow)
+        self.started_at = time.monotonic()
+        self.last_frame_at: float | None = None
         self.pipeline = Gst.Pipeline.new("capture")
 
         source = device.create_source()
@@ -64,7 +71,10 @@ class Capture:
         queue.set_property("max-size-bytes", 0)
         queue.set_property("max-size-time", 0)
         Gst.util_set_object_arg(queue, "leaky", "downstream")
-        sink, self.paintable = _make_sink()
+        # Emitted (from the streaming thread) right before a frame is dropped.
+        queue.connect("overrun", self._on_overrun)
+        sink, self.paintable, self.uses_gl = _make_sink()
+        self._frame_handler = self.paintable.connect("invalidate-contents", self._on_frame)
 
         for element in (source, capsfilter, queue, sink):
             self.pipeline.add(element)
@@ -88,7 +98,16 @@ class Capture:
         self.pipeline.set_state(Gst.State.NULL)
         self._bus.disconnect(self._bus_handler)
         self._bus.remove_signal_watch()
+        self.paintable.disconnect(self._frame_handler)
         self.pipeline = None
+
+    def _on_frame(self, _paintable) -> None:
+        # Main thread, once per new frame: keep it trivial.
+        self.frames += 1
+        self.last_frame_at = time.monotonic()
+
+    def _on_overrun(self, _queue) -> None:
+        self.dropped += 1
 
     def _on_message(self, _bus, message: Gst.Message) -> None:
         if message.type == Gst.MessageType.ERROR:

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from gi.repository import Gdk, GLib, Gtk
+import time
+from dataclasses import dataclass
+
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import audio
 from .devices import Mode, VideoDevice, list_devices, resolution_label
@@ -10,11 +13,35 @@ from .video import Capture, CaptureError
 VOLUME_STEP = 5
 CURSOR_HIDE_MS = 2000
 OSD_MS = 1500
+WATCHDOG_MS = 500
+RETRY_MS = 1000
+FIRST_FRAME_TIMEOUT_S = 3.0
+STALL_TIMEOUT_S = 2.0
 
 SHORTCUTS_HINT = (
     "F11 / F / double-click: fullscreen  ·  ↑ ↓ / scroll: volume  ·  "
-    "M: mute  ·  Backspace: settings"
+    "M: mute  ·  I: stats  ·  Backspace: settings"
 )
+
+
+@dataclass
+class Session:
+    """What the user asked to stream. Survives pipeline restarts (signal loss, unplug)."""
+    device_name: str
+    mode: Mode
+    audio_source: audio.AudioSource | None
+
+
+def _fps_label(fps: str) -> str:
+    try:
+        n, d = (int(x) for x in fps.split("/"))
+    except ValueError:
+        return fps
+    return f"{n}" if d == 1 else f"{n / d:.2f}".rstrip("0").rstrip(".")
+
+
+def _preset_mode_label(p: dict) -> str:
+    return f"{p['width']}×{p['height']} · {_fps_label(p['fps'])} fps"
 
 
 class MainWindow(Gtk.ApplicationWindow):
@@ -30,13 +57,20 @@ class MainWindow(Gtk.ApplicationWindow):
         self.modes: list[Mode] = []
         self.audio_sources: list[audio.AudioSource | None] = []
 
+        self.session: Session | None = None
         self.capture: Capture | None = None
         self.loopback: audio.Loopback | None = None
 
         self._updating_volume_widgets = False
         self._osd_timer = 0
         self._cursor_timer = 0
+        self._watchdog_timer = 0
+        self._retry_timer = 0
+        self._stats_timer = 0
+        self._inhibit_cookie = 0
+        self._signal_lost = False
         self._last_pointer: tuple[float, float] | None = None
+        self._stats_prev: tuple[float, float, int] | None = None
 
         self._build_header()
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
@@ -52,6 +86,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.connect("notify::fullscreened", self._on_fullscreen_changed)
 
         self._show_setup()
+        self._rebuild_presets()
         self.refresh_devices()
 
     # ------------------------------------------------------------------ UI --
@@ -67,6 +102,11 @@ class MainWindow(Gtk.ApplicationWindow):
                                             tooltip_text="Fullscreen (F11)")
         self.fullscreen_button.connect("clicked", lambda *_: self.toggle_fullscreen())
         header.pack_end(self.fullscreen_button)
+
+        self.stats_button = Gtk.ToggleButton(icon_name="utilities-system-monitor-symbolic",
+                                             tooltip_text="Stats (I)", focusable=False)
+        self.stats_button.connect("toggled", lambda b: self.set_stats_visible(b.get_active()))
+        header.pack_end(self.stats_button)
 
         self.volume_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self.volume_scale.set_draw_value(False)
@@ -84,6 +124,27 @@ class MainWindow(Gtk.ApplicationWindow):
         self._sync_volume_widgets()
 
     def _build_setup_page(self) -> Gtk.Widget:
+        # Presets ("quick start")
+        presets_header = Gtk.Box(spacing=6)
+        presets_header.append(Gtk.Label(label="Presets", xalign=0, hexpand=True,
+                                        css_classes=["heading"]))
+        self.presets_menu = Gtk.MenuButton(icon_name="document-edit-symbolic",
+                                           tooltip_text="Manage presets",
+                                           css_classes=["flat"])
+        self.presets_popover = Gtk.Popover()
+        self.presets_popover.connect("show", lambda *_: self._rebuild_presets_popover())
+        self.presets_menu.set_popover(self.presets_popover)
+        presets_header.append(self.presets_menu)
+
+        self.presets_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                                        homogeneous=True, max_children_per_line=3,
+                                        min_children_per_line=1,
+                                        column_spacing=8, row_spacing=8)
+        self.presets_empty = Gtk.Label(
+            label="No presets. Pick a mode below and add one with the edit button.",
+            wrap=True, css_classes=["dim-label", "caption"], xalign=0)
+
+        # Manual selection
         grid = Gtk.Grid(row_spacing=12, column_spacing=12)
 
         def row(index: int, label: str, widget: Gtk.Widget) -> None:
@@ -123,13 +184,23 @@ class MainWindow(Gtk.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
                       halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
                       margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
-        box.set_size_request(440, -1)
+        box.set_size_request(460, -1)
         box.append(Gtk.Label(label="Simple UVC Viewer", css_classes=["title-1"]))
+        presets = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        presets.append(presets_header)
+        presets.append(self.presets_flow)
+        presets.append(self.presets_empty)
+        box.append(presets)
+        box.append(Gtk.Separator())
         box.append(grid)
         box.append(self.error_label)
         box.append(self.start_button)
         box.append(hint)
-        return box
+
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      propagate_natural_height=True)
+        scroller.set_child(box)
+        return scroller
 
     def _build_video_page(self) -> Gtk.Widget:
         self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN,
@@ -143,7 +214,27 @@ class MainWindow(Gtk.ApplicationWindow):
                                 halign=Gtk.Align.CENTER, valign=Gtk.Align.START,
                                 margin_top=24)
 
+        self.status_title = Gtk.Label(css_classes=["title-2"])
+        self.status_detail = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
+                                       max_width_chars=60)
+        status_hint = Gtk.Label(label="Retrying automatically · Backspace: settings",
+                                css_classes=["caption", "dim-label"])
+        self.status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                  halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
+                                  css_classes=["status-box"], can_target=False,
+                                  visible=False)
+        self.status_box.append(self.status_title)
+        self.status_box.append(self.status_detail)
+        self.status_box.append(status_hint)
+
+        self.stats_label = Gtk.Label(css_classes=["stats-label"], xalign=0,
+                                     halign=Gtk.Align.START, valign=Gtk.Align.START,
+                                     margin_top=12, margin_start=12,
+                                     can_target=False, visible=False)
+
         self.video_area = Gtk.Overlay(child=offload, css_classes=["video-area"])
+        self.video_area.add_overlay(self.status_box)
+        self.video_area.add_overlay(self.stats_label)
         self.video_area.add_overlay(self.osd)
 
         click = Gtk.GestureClick()
@@ -160,6 +251,105 @@ class MainWindow(Gtk.ApplicationWindow):
         self.video_area.add_controller(motion)
         return self.video_area
 
+    # ----------------------------------------------------------- presets ---
+
+    def _rebuild_presets(self) -> None:
+        self.presets_flow.remove_all()
+        for preset in self.settings["presets"]:
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            content.append(Gtk.Label(label=preset["name"], css_classes=["heading"],
+                                     ellipsize=Pango.EllipsizeMode.END))
+            content.append(Gtk.Label(label=_preset_mode_label(preset),
+                                     css_classes=["caption", "dim-label"]))
+            button = Gtk.Button(child=content, tooltip_text=f"Start {preset['name']}")
+            button.connect("clicked", lambda _b, name=preset["name"]: self.start_preset(name))
+            self.presets_flow.append(button)
+        has_presets = bool(self.settings["presets"])
+        self.presets_flow.set_visible(has_presets)
+        self.presets_empty.set_visible(not has_presets)
+
+    def _rebuild_presets_popover(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        for preset in self.settings["presets"]:
+            row = Gtk.Box(spacing=12)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            text.append(Gtk.Label(label=preset["name"], xalign=0))
+            text.append(Gtk.Label(label=_preset_mode_label(preset), xalign=0,
+                                  css_classes=["caption", "dim-label"]))
+            row.append(text)
+            delete = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["flat"],
+                                tooltip_text=f"Delete {preset['name']}",
+                                valign=Gtk.Align.CENTER)
+            delete.connect("clicked", lambda _b, name=preset["name"]: self._delete_preset(name))
+            row.append(delete)
+            box.append(row)
+        if self.settings["presets"]:
+            box.append(Gtk.Separator())
+
+        mode = self._selected_mode()
+        box.append(Gtk.Label(
+            label=f"Add current mode ({mode.resolution_label.split('  ')[0]} · {mode.fps_label})"
+            if mode else "Pick a mode first", xalign=0, css_classes=["caption", "dim-label"]))
+        add_row = Gtk.Box(spacing=6)
+        entry = Gtk.Entry(placeholder_text="Preset name", hexpand=True, sensitive=mode is not None)
+        add = Gtk.Button(label="Add", css_classes=["suggested-action"], sensitive=False)
+        entry.connect("changed", lambda e: add.set_sensitive(bool(e.get_text().strip())))
+        entry.connect("activate", lambda e: self._add_preset(e.get_text()))
+        add.connect("clicked", lambda _b: self._add_preset(entry.get_text()))
+        add_row.append(entry)
+        add_row.append(add)
+        box.append(add_row)
+        box.set_size_request(300, -1)
+        self.presets_popover.set_child(box)
+
+    def _add_preset(self, name: str) -> None:
+        name = name.strip()
+        mode = self._selected_mode()
+        if not name or mode is None:
+            return
+        existing = self.settings.find_preset(name)
+        preset = {"name": name, "width": mode.width, "height": mode.height, "fps": mode.fps_key}
+        if existing is not None:
+            self.settings["presets"][self.settings["presets"].index(existing)] = preset
+        else:
+            self.settings["presets"].append(preset)
+        self.settings.save()
+        self._rebuild_presets()
+        self.presets_popover.popdown()
+
+    def _delete_preset(self, name: str) -> None:
+        preset = self.settings.find_preset(name)
+        if preset is not None:
+            self.settings["presets"].remove(preset)
+            self.settings.save()
+        self._rebuild_presets()
+        self._rebuild_presets_popover()
+
+    def start_preset(self, name: str) -> None:
+        preset = self.settings.find_preset(name)
+        if preset is None:
+            self.stop_capture()
+            self._show_error(f"There is no preset called “{name}”.")
+            return
+        if not self._select_mode(preset["width"], preset["height"], preset["fps"]):
+            device = self._selected_device()
+            self.stop_capture()
+            self._show_error(f"{device.name if device else 'No device'} can't do "
+                             f"{_preset_mode_label(preset)} (preset “{preset['name']}”).")
+            return
+        self.start_capture()
+
+    def _select_mode(self, width: int, height: int, fps: str) -> bool:
+        if (width, height) not in self.resolutions:
+            return False
+        self.resolution_dropdown.set_selected(self.resolutions.index((width, height)))
+        keys = [m.fps_key for m in self.modes]
+        if fps not in keys:
+            return False
+        self.fps_dropdown.set_selected(keys.index(fps))
+        return True
+
     # ------------------------------------------------------ device choices --
 
     @staticmethod
@@ -174,8 +364,7 @@ class MainWindow(Gtk.ApplicationWindow):
         names = [d.name for d in self.devices]
         selected = names.index(self.settings["device"]) if self.settings["device"] in names else 0
         if not names:
-            names_shown = ["No capture device found"]
-            self._set_strings(self.device_dropdown, names_shown, 0)
+            self._set_strings(self.device_dropdown, ["No capture device found"], 0)
             self.device_dropdown.set_sensitive(False)
         else:
             self._set_strings(self.device_dropdown, names, selected)
@@ -250,11 +439,16 @@ class MainWindow(Gtk.ApplicationWindow):
         self._set_strings(self.fps_dropdown, [m.fps_label for m in self.modes], selected)
         self.start_button.set_sensitive(bool(self.modes))
 
-    # ---------------------------------------------------------- capture ----
+    # ---------------------------------------------------------- session ----
 
     def start_capture(self) -> None:
+        """Start streaming with what's selected on the settings page."""
+        if self.session is not None:
+            self.stop_capture()
         device, mode = self._selected_device(), self._selected_mode()
         if device is None or mode is None:
+            self._show_error("No capture device found." if device is None
+                             else "Pick a resolution and frame rate.")
             return
         source = self.audio_sources[self.audio_dropdown.get_selected()] if self.audio_sources else None
         self.settings.update(device=device.name, width=mode.width, height=mode.height,
@@ -263,42 +457,84 @@ class MainWindow(Gtk.ApplicationWindow):
         self.settings.save()
         self.error_label.set_visible(False)
 
+        self.session = Session(device.name, mode, source)
         try:
-            capture = Capture(device, mode, self._on_capture_error)
-            self.picture.set_paintable(capture.paintable)
-            capture.start()
+            self._open_pipeline(device)
         except CaptureError as e:
-            self.picture.set_paintable(None)
+            self.session = None
             self._show_error(str(e))
             return
-        self.capture = capture
 
         message = f"{mode.resolution_label} · {mode.fps_label}"
-        if source is not None:
-            self.loopback = audio.Loopback()
-            try:
-                self.loopback.start(source.name, self.volume, self.muted)
-            except audio.AudioError as e:
-                self.loopback = None
-                message += f" · audio failed: {e}"
+        if not self._start_audio():
+            message += " · audio failed"
 
         self.stack.set_visible_child_name("video")
         self.back_button.set_visible(True)
         self.volume_box.set_visible(self.loopback is not None)
         self.fullscreen_button.set_visible(True)
+        self.stats_button.set_visible(True)
+
+        # Controllers don't count as user activity: without this the screen
+        # dims/locks mid-game.
+        app = self.get_application()
+        self._inhibit_cookie = app.inhibit(
+            self, Gtk.ApplicationInhibitFlags.IDLE | Gtk.ApplicationInhibitFlags.SUSPEND,
+            "Showing live video")
+        self._watchdog_timer = GLib.timeout_add(WATCHDOG_MS, self._watchdog)
+        self.set_stats_visible(bool(self.settings["show_stats"]))
         self._show_osd(message)
         self._schedule_cursor_hide()
 
-    def stop_capture(self) -> None:
+    def _open_pipeline(self, device: VideoDevice) -> None:
+        capture = Capture(device, self.session.mode, self._on_capture_error)
+        self.picture.set_paintable(capture.paintable)
+        try:
+            capture.start()
+        except CaptureError:
+            self.picture.set_paintable(None)
+            raise
+        self.capture = capture
+        self._stats_prev = None
+
+    def _close_pipeline(self) -> None:
         if self.capture is not None:
             self.capture.stop()
             self.capture = None
         self.picture.set_paintable(None)
+
+    def _start_audio(self) -> bool:
+        source = self.session.audio_source if self.session else None
+        if source is None:
+            return True
+        self.loopback = audio.Loopback()
+        try:
+            self.loopback.start(source.name, self.volume, self.muted)
+        except audio.AudioError:
+            self.loopback = None
+            return False
+        return True
+
+    def stop_capture(self) -> None:
+        for attr in ("_watchdog_timer", "_retry_timer", "_stats_timer"):
+            timer = getattr(self, attr)
+            if timer:
+                GLib.source_remove(timer)
+                setattr(self, attr, 0)
+        self._close_pipeline()
         if self.loopback is not None:
             self.loopback.stop()
             self.loopback = None
-        self.settings.update(volume=self.volume, muted=self.muted)
-        self.settings.save()
+        if self._inhibit_cookie:
+            self.get_application().uninhibit(self._inhibit_cookie)
+            self._inhibit_cookie = 0
+        was_streaming = self.session is not None
+        self.session = None
+        self._signal_lost = False
+        self.status_box.set_visible(False)
+        if was_streaming:
+            self.settings.update(volume=self.volume, muted=self.muted)
+            self.settings.save()
         if self.is_fullscreen():
             self.unfullscreen()
         self._show_setup()
@@ -310,16 +546,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.back_button.set_visible(False)
         self.volume_box.set_visible(False)
         self.fullscreen_button.set_visible(False)
-
-    def _on_capture_error(self, message: str) -> None:
-        # Called from the bus watch (main thread). Defer so we don't tear the
-        # pipeline down from inside its own message handler.
-        def handle() -> bool:
-            if self.capture is not None:
-                self.stop_capture()
-                self._show_error(message)
-            return GLib.SOURCE_REMOVE
-        GLib.idle_add(handle)
+        self.stats_button.set_visible(False)
 
     def _show_error(self, message: str) -> None:
         self.error_label.set_label(message)
@@ -328,6 +555,127 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_close(self, *_args) -> bool:
         self.stop_capture()
         return False
+
+    # ------------------------------------------------- signal loss / retry --
+
+    def _on_capture_error(self, message: str) -> None:
+        # Called from the bus watch. Defer so the pipeline isn't torn down from
+        # inside its own message handler.
+        def handle() -> bool:
+            self._lose_signal("No signal", message)
+            return GLib.SOURCE_REMOVE
+        GLib.idle_add(handle)
+
+    def _lose_signal(self, title: str, detail: str) -> None:
+        if self.session is None:
+            return
+        self._close_pipeline()
+        self._signal_lost = True
+        self._show_status(title, detail)
+        if not self._retry_timer:
+            self._retry_timer = GLib.timeout_add(RETRY_MS, self._retry)
+
+    def _retry(self) -> bool:
+        self._retry_timer = 0
+        if self.session is None or self.capture is not None:
+            return GLib.SOURCE_REMOVE
+        session = self.session
+        # Re-scan: after a replug the device may have a new /dev/video* node.
+        device = next((d for d in list_devices() if d.name == session.device_name), None)
+        if device is None:
+            self._lose_signal("Device disconnected", f"Waiting for {session.device_name}…")
+        elif session.mode not in device.modes:
+            self._lose_signal("Mode unavailable",
+                              f"{session.device_name} doesn't offer "
+                              f"{session.mode.resolution_label} · {session.mode.fps_label} right now.")
+        else:
+            try:
+                self._open_pipeline(device)
+            except CaptureError as e:
+                self._lose_signal("No signal", str(e))
+        return GLib.SOURCE_REMOVE
+
+    def _watchdog(self) -> bool:
+        capture = self.capture
+        if capture is None:
+            return GLib.SOURCE_CONTINUE
+        now = time.monotonic()
+        if capture.last_frame_at is None:
+            if now - capture.started_at > FIRST_FRAME_TIMEOUT_S:
+                self._lose_signal("No signal", "The device isn't sending any frames.")
+            return GLib.SOURCE_CONTINUE
+
+        if self._signal_lost:
+            self._signal_lost = False
+            self.status_box.set_visible(False)
+            # The sound server may have dropped the loopback if the device
+            # went away.
+            if self.loopback is not None and not self.loopback.is_alive():
+                self.loopback.stop()
+                self.loopback = None
+                self._start_audio()
+                self.volume_box.set_visible(self.loopback is not None)
+
+        timeout = max(STALL_TIMEOUT_S, 3 / capture.mode.fps)
+        if now - capture.last_frame_at > timeout:
+            self._lose_signal("No signal", "The device stopped sending frames.")
+        return GLib.SOURCE_CONTINUE
+
+    def _show_status(self, title: str, detail: str) -> None:
+        self.status_title.set_label(title)
+        self.status_detail.set_label(detail)
+        self.status_box.set_visible(True)
+
+    # ------------------------------------------------------------ stats ----
+
+    def set_stats_visible(self, visible: bool) -> None:
+        if self.stats_button.get_active() != visible:
+            self.stats_button.set_active(visible)  # re-enters via "toggled"
+            return
+        self.settings["show_stats"] = visible
+        self.stats_label.set_visible(visible)
+        if self._stats_timer:
+            GLib.source_remove(self._stats_timer)
+            self._stats_timer = 0
+        if visible and self.session is not None:
+            self._stats_prev = None
+            self._update_stats()
+            self._stats_timer = GLib.timeout_add(1000, self._update_stats)
+
+    def _update_stats(self) -> bool:
+        session, capture = self.session, self.capture
+        if session is None:
+            self._stats_timer = 0
+            return GLib.SOURCE_REMOVE
+        now, cpu = time.monotonic(), time.process_time()
+        frames = capture.frames if capture else 0
+        prev, self._stats_prev = self._stats_prev, (now, cpu, frames)
+
+        mode = session.mode
+        lines = [("Mode", f"{mode.width}×{mode.height} @ {mode.fps_label} ({mode.format})")]
+        if prev is None:
+            lines.append(("Capture", "…"))
+        else:
+            dt = now - prev[0]
+            lines.append(("Capture", f"{(frames - prev[2]) / dt:.1f} fps"))
+        clock = self.get_frame_clock()
+        if clock is not None:
+            lines.append(("Display", f"{clock.get_fps():.1f} fps"))
+        lines.append(("Dropped", str(capture.dropped) if capture else "–"))
+        if prev is not None:
+            lines.append(("CPU", f"{(cpu - prev[1]) / (now - prev[0]) * 100:.1f}%"))
+        if capture is not None:
+            lines.append(("Render", "GPU (GL)" if capture.uses_gl else "CPU conversion"))
+        else:
+            lines.append(("Signal", self.status_title.get_label() or "–"))
+        if self.loopback is not None:
+            lines.append(("Audio", f"loopback {audio.LATENCY_MSEC} ms · "
+                                   f"{'muted' if self.muted else f'{self.volume}%'}"))
+        else:
+            lines.append(("Audio", "off"))
+        width = max(len(k) for k, _ in lines)
+        self.stats_label.set_label("\n".join(f"{k.ljust(width)}  {v}" for k, v in lines))
+        return GLib.SOURCE_CONTINUE
 
     # ----------------------------------------------------------- volume ----
 
@@ -396,6 +744,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self.set_volume(self.volume - VOLUME_STEP)
         elif keyval in (Gdk.KEY_m, Gdk.KEY_M):
             self.toggle_mute()
+        elif keyval in (Gdk.KEY_i, Gdk.KEY_I, Gdk.KEY_F3):
+            self.set_stats_visible(not self.stats_label.get_visible())
         elif keyval == Gdk.KEY_BackSpace:
             self.stop_capture()
         else:

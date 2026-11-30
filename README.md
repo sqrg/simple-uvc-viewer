@@ -17,6 +17,24 @@ flatpak install --user simple-uvc-viewer.flatpak
 
 The GNOME runtime is pulled from Flathub automatically if you don't have it.
 
+## Features
+
+- **Presets**: one-click start for the modes you use (ships with *Switch* 1080p60 and
+  *Steam Deck* 720p60). Add or remove them with the edit button.
+- **Start from the launcher**: right-click the app icon for *Start with Last Settings* or
+  a preset, or use the command line:
+  ```sh
+  flatpak run io.github.sqrg.SimpleUvcViewer --preset=steam-deck
+  flatpak run io.github.sqrg.SimpleUvcViewer --last
+  ```
+  If the app is already open, the running window switches to that mode.
+- **Survives signal loss**: when the console sleeps, the cable is unplugged or the device
+  errors out, the video stays open showing *No signal* and reconnects on its own.
+- **Keeps the screen awake** while streaming: controllers don't count as activity, so
+  without this the screen would dim or lock mid-game.
+- **Stats overlay** (I): capture fps, display fps, dropped frames, CPU, render path, audio.
+- The last device, mode, audio source and volume are remembered.
+
 ## Shortcuts (while streaming)
 
 | Key | Action |
@@ -25,10 +43,9 @@ The GNOME runtime is pulled from Flathub automatically if you don't have it.
 | Esc | Leave fullscreen |
 | ↑ ↓ / + − / mouse wheel | Volume ±5% |
 | M | Mute |
+| I / F3 | Stats overlay |
 | Backspace | Stop, back to settings |
 | Ctrl+Q | Quit |
-
-The last device, mode, audio source and volume are remembered.
 
 ## How it stays fast
 

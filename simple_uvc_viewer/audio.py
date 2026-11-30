@@ -115,6 +115,16 @@ class Loopback:
                 return str(s["index"])
         return None
 
+    def is_alive(self) -> bool:
+        """False if the sound server dropped our module (e.g. the device was unplugged)."""
+        if self.module is None:
+            return False
+        try:
+            out = _pactl("list", "short", "modules").stdout
+        except (subprocess.SubprocessError, OSError):
+            return True  # can't tell; assume fine
+        return any(line.split("\t", 1)[0] == self.module for line in out.splitlines())
+
     def set_volume(self, volume: int, muted: bool) -> None:
         """Non-blocking. Rapid changes are coalesced: one pactl call at a time."""
         self._wanted = 0 if muted else max(0, min(100, int(volume)))

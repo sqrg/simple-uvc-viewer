@@ -14,6 +14,16 @@
   <launchable type="desktop-id">io.github.sqrg.SimpleUvcViewer.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-11-29">
+      <description>
+        <ul>
+          <li>Presets with one-click start, launcher actions and --preset / --last options</li>
+          <li>Automatic reconnect when the signal is lost or the device is unplugged</li>
+          <li>Keeps the screen awake while streaming</li>
+          <li>Stats overlay (I)</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-29"/>
   </releases>
 </component>

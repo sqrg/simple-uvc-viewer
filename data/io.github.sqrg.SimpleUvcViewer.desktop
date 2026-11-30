@@ -8,3 +8,16 @@ Type=Application
 Categories=AudioVideo;Video;
 Keywords=capture;hdmi;elgato;switch;steam deck;console;
 StartupNotify=true
+Actions=last;switch;steam-deck;
+
+[Desktop Action last]
+Name=Start with Last Settings
+Exec=simple-uvc-viewer --last
+
+[Desktop Action switch]
+Name=Start Switch Preset (1080p 60 fps)
+Exec=simple-uvc-viewer --preset=switch
+
+[Desktop Action steam-deck]
+Name=Start Steam Deck Preset (720p 60 fps)
+Exec=simple-uvc-viewer --preset=steam-deck

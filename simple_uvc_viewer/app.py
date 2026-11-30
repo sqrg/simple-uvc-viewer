@@ -30,13 +30,43 @@ CSS = """
   border-radius: 999px;
   font-weight: bold;
 }
+.status-box {
+  background-color: rgba(0, 0, 0, 0.7);
+  color: white;
+  padding: 24px 36px;
+  border-radius: 18px;
+}
+.stats-label {
+  background-color: rgba(0, 0, 0, 0.7);
+  color: white;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-family: monospace;
+  font-size: 0.9em;
+}
 """
 
 
 class Application(Gtk.Application):
     def __init__(self) -> None:
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        # HANDLES_COMMAND_LINE: `simple-uvc-viewer --preset X` while the app is
+        # already open is forwarded to the running window.
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = None
+        self.add_main_option("preset", ord("p"), GLib.OptionFlags.NONE, GLib.OptionArg.STRING,
+                             "Start streaming with a preset (e.g. switch, steam-deck)", "NAME")
+        self.add_main_option("last", ord("l"), GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+                             "Start streaming with the last used settings", None)
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        options = command_line.get_options_dict().end().unpack()
+        self.activate()
+        if "preset" in options:
+            self.window.start_preset(options["preset"])
+        elif options.get("last"):
+            self.window.start_capture()
+        return 0
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
