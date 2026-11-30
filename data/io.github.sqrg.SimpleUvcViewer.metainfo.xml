@@ -14,6 +14,13 @@
   <launchable type="desktop-id">io.github.sqrg.SimpleUvcViewer.desktop</launchable>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.1" date="2026-11-29">
+      <description>
+        <ul>
+          <li>Fix resolutions missing from the list when a device reports several widths at once (e.g. 640 × 480 and 720 × 480 on the Elgato 4K X)</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-11-29">
       <description>
         <ul>
