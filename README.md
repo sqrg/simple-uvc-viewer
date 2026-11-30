@@ -88,6 +88,12 @@ Or run directly on the host (needs `python3-gobject`, GTK 4 and `gstreamer1-plug
 ./bin/simple-uvc-viewer
 ```
 
+Run the tests (no capture device needed):
+
+```sh
+python3 -m unittest
+```
+
 ## Releasing
 
 Releases are built by GitHub Actions ([release.yml](.github/workflows/release.yml)):
