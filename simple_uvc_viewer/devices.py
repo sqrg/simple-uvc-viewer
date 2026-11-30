@@ -147,16 +147,30 @@ def parse_modes(caps: Gst.Caps | None) -> list[Mode]:
         if not formats:
             continue
         fmt = min(formats, key=PREFERRED_FORMATS.index)
-        ok_w, width = struct.get_int("width")
-        ok_h, height = struct.get_int("height")
-        if not (ok_w and ok_h):
+        widths = _parse_sizes(text, "width")
+        heights = _parse_sizes(text, "height")
+        if not (widths and heights):
             continue  # size ranges: not a real capture card mode
-        for n, d in _parse_rates(text):
-            key = (width, height, n, d)
-            current = best.get(key)
-            if current is None or PREFERRED_FORMATS.index(fmt) < PREFERRED_FORMATS.index(current):
-                best[key] = fmt
+        rates = _parse_rates(text)
+        for width in widths:
+            for height in heights:
+                for n, d in rates:
+                    key = (width, height, n, d)
+                    current = best.get(key)
+                    if current is None or PREFERRED_FORMATS.index(fmt) < PREFERRED_FORMATS.index(current):
+                        best[key] = fmt
     return [Mode(w, h, n, d, fmt) for (w, h, n, d), fmt in best.items()]
+
+
+def _parse_sizes(text: str, name: str) -> list[int]:
+    """A fixed size or a list of them (e.g. "width=(int){ 720, 640 }"); ranges give []."""
+    match = re.search(rf"\b{name}=\(int\)(\{{[^}}]*\}}|\d+)", text)
+    if not match:
+        return []
+    try:
+        return [int(v) for v in _split_list(match.group(1))]
+    except ValueError:
+        return []
 
 
 def _clean_name(name: str) -> str:
