@@ -22,7 +22,7 @@ DEFAULTS = {
 class Settings(dict):
     def __init__(self) -> None:
         super().__init__(DEFAULTS)
-        self._path = os.path.join(GLib.get_user_config_dir(), "elgato-capture", "settings.json")
+        self._path = os.path.join(GLib.get_user_config_dir(), "simple-uvc-viewer", "settings.json")
         try:
             with open(self._path, encoding="utf-8") as f:
                 stored = json.load(f)

@@ -1,8 +1,8 @@
-id: io.github.sqrg.ElgatoCapture
+id: io.github.sqrg.SimpleUvcViewer
 runtime: org.gnome.Platform
 runtime-version: '51'
 sdk: org.gnome.Sdk
-command: elgato-capture
+command: simple-uvc-viewer
 
 finish-args:
   - --socket=wayland
@@ -14,12 +14,12 @@ finish-args:
   - --socket=pulseaudio
 
 modules:
-  - name: elgato-capture
+  - name: simple-uvc-viewer
     buildsystem: simple
     build-commands:
-      - install -Dm755 bin/elgato-capture -t /app/bin
-      - install -Dm644 elgato_capture/*.py -t /app/share/elgato-capture/elgato_capture
-      - python3 -m compileall -q /app/share/elgato-capture
+      - install -Dm755 bin/simple-uvc-viewer -t /app/bin
+      - install -Dm644 simple_uvc_viewer/*.py -t /app/share/simple-uvc-viewer/simple_uvc_viewer
+      - python3 -m compileall -q /app/share/simple-uvc-viewer
       - install -Dm644 data/${FLATPAK_ID}.desktop -t /app/share/applications
       - install -Dm644 data/${FLATPAK_ID}.metainfo.xml -t /app/share/metainfo
       - install -Dm644 data/${FLATPAK_ID}.svg -t /app/share/icons/hicolor/scalable/apps
@@ -28,8 +28,8 @@ modules:
         path: bin
         dest: bin
       - type: dir
-        path: elgato_capture
-        dest: elgato_capture
+        path: simple_uvc_viewer
+        dest: simple_uvc_viewer
       - type: dir
         path: data
         dest: data

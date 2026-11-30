@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from gi.repository import Gio
 
-TAG = "ElgatoCaptureLoopback"
+TAG = "SimpleUvcViewerLoopback"
 LATENCY_MSEC = 5
 
 

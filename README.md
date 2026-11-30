@@ -1,4 +1,4 @@
-# Elgato Capture
+# Simple UVC Viewer
 
 Low-latency viewer for HDMI capture cards on Linux. Pick a resolution and frame rate, press **Start**, play.
 
@@ -9,10 +9,10 @@ Elgato 4K X, but it works with any UVC capture device.
 
 ## Install
 
-Download `elgato-capture.flatpak` from the [latest release](../../releases/latest) and run:
+Download `simple-uvc-viewer.flatpak` from the [latest release](../../releases/latest) and run:
 
 ```sh
-flatpak install --user elgato-capture.flatpak
+flatpak install --user simple-uvc-viewer.flatpak
 ```
 
 The GNOME runtime is pulled from Flathub automatically if you don't have it.
@@ -61,23 +61,23 @@ Then:
 
 ```sh
 ./build-flatpak.sh            # build + install for this user
-./build-flatpak.sh --bundle   # also produce elgato-capture.flatpak
-flatpak run io.github.sqrg.ElgatoCapture
+./build-flatpak.sh --bundle   # also produce simple-uvc-viewer.flatpak
+flatpak run io.github.sqrg.SimpleUvcViewer
 ```
 
 Or run directly on the host (needs `python3-gobject`, GTK 4 and `gstreamer1-plugin-gtk4`):
 
 ```sh
-./bin/elgato-capture
+./bin/simple-uvc-viewer
 ```
 
 ## Layout
 
-- `elgato_capture/devices.py` – device & mode discovery (GStreamer device providers)
-- `elgato_capture/video.py` – the video pipeline
-- `elgato_capture/audio.py` – audio loopback + volume (`pactl`)
-- `elgato_capture/window.py` – UI
-- `io.github.sqrg.ElgatoCapture.yml` – Flatpak manifest
+- `simple_uvc_viewer/devices.py` – device & mode discovery (GStreamer device providers)
+- `simple_uvc_viewer/video.py` – the video pipeline
+- `simple_uvc_viewer/audio.py` – audio loopback + volume (`pactl`)
+- `simple_uvc_viewer/window.py` – UI
+- `io.github.sqrg.SimpleUvcViewer.yml` – Flatpak manifest
 
 ## Porting to macOS / Windows
 

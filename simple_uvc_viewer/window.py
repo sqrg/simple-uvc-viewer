@@ -19,7 +19,7 @@ SHORTCUTS_HINT = (
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application, settings: Settings) -> None:
-        super().__init__(application=app, title="Elgato Capture")
+        super().__init__(application=app, title="Simple UVC Viewer")
         self.set_default_size(1280, 760)
         self.settings = settings
         self.volume: int = int(settings["volume"])
@@ -124,7 +124,7 @@ class MainWindow(Gtk.ApplicationWindow):
                       halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
                       margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
         box.set_size_request(440, -1)
-        box.append(Gtk.Label(label="Elgato Capture", css_classes=["title-1"]))
+        box.append(Gtk.Label(label="Simple UVC Viewer", css_classes=["title-1"]))
         box.append(grid)
         box.append(self.error_label)
         box.append(self.start_button)

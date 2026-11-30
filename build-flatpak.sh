@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build and install the Flatpak for the current user.
 #   ./build-flatpak.sh            build + install
-#   ./build-flatpak.sh --bundle   also write elgato-capture.flatpak (to copy to another machine)
+#   ./build-flatpak.sh --bundle   also write simple-uvc-viewer.flatpak (to copy to another machine)
 #
 # One-time setup:
 #   flatpak install --user flathub org.flatpak.Builder org.gnome.Sdk//51
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_ID=io.github.sqrg.ElgatoCapture
+APP_ID=io.github.sqrg.SimpleUvcViewer
 
 if command -v flatpak-builder >/dev/null; then
   BUILDER=(flatpak-builder)
@@ -34,6 +34,6 @@ fi
 if [[ "${1:-}" == "--bundle" ]]; then
   # --runtime-repo lets `flatpak install` fetch the GNOME runtime from Flathub.
   flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-    build/repo elgato-capture.flatpak "$APP_ID"
-  echo "Wrote elgato-capture.flatpak"
+    build/repo simple-uvc-viewer.flatpak "$APP_ID"
+  echo "Wrote simple-uvc-viewer.flatpak"
 fi
