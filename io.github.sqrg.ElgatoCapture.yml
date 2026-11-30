@@ -1,0 +1,35 @@
+id: io.github.sqrg.ElgatoCapture
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: elgato-capture
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # GPU (dri) + capture card (/dev/video*)
+  - --device=all
+  # Audio loopback is created through the PulseAudio protocol (pipewire-pulse)
+  - --socket=pulseaudio
+
+modules:
+  - name: elgato-capture
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bin/elgato-capture -t /app/bin
+      - install -Dm644 elgato_capture/*.py -t /app/share/elgato-capture/elgato_capture
+      - python3 -m compileall -q /app/share/elgato-capture
+      - install -Dm644 data/${FLATPAK_ID}.desktop -t /app/share/applications
+      - install -Dm644 data/${FLATPAK_ID}.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/${FLATPAK_ID}.svg -t /app/share/icons/hicolor/scalable/apps
+    sources:
+      - type: dir
+        path: bin
+        dest: bin
+      - type: dir
+        path: elgato_capture
+        dest: elgato_capture
+      - type: dir
+        path: data
+        dest: data

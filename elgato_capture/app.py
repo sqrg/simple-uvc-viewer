@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+import os
+import signal
+import sys
+
+# GTK >= 4.16 defaults to its Vulkan renderer, which has to import every GL
+# video frame from the sink: at 1440p120 that costs ~70% of a core and drops
+# frames. The GL renderer draws the sink's GL textures directly (~14%).
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("GSK_RENDERER", "gl")
+
+import gi
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gst", "1.0")
+gi.require_version("Gtk", "4.0")
+
+from gi.repository import Gdk, Gio, GLib, Gst, Gtk  # noqa: E402
+
+from . import APP_ID, audio  # noqa: E402
+from .settings import Settings  # noqa: E402
+
+CSS = """
+.video-area { background-color: black; }
+.osd-label {
+  background-color: rgba(0, 0, 0, 0.7);
+  color: white;
+  padding: 8px 18px;
+  border-radius: 999px;
+  font-weight: bold;
+}
+"""
+
+
+class Application(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.window = None
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+
+        audio.cleanup_stale()
+
+    def do_activate(self) -> None:
+        if self.window is None:
+            from .window import MainWindow
+            self.window = MainWindow(self, Settings())
+        self.window.present()
+
+    def do_shutdown(self) -> None:
+        if self.window is not None:
+            self.window.stop_capture()
+        Gtk.Application.do_shutdown(self)
+
+
+def main() -> int:
+    Gst.init(None)
+    app = Application()
+
+    def on_signal() -> bool:
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, on_signal)
+    return app.run(sys.argv)

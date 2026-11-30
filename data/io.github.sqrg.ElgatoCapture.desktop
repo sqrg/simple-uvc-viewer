@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Elgato Capture
+Comment=Low-latency viewer for HDMI capture cards
+Exec=elgato-capture
+Icon=io.github.sqrg.ElgatoCapture
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;
+Keywords=capture;hdmi;elgato;switch;steam deck;console;
+StartupNotify=true

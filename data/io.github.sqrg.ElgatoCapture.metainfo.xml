@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.sqrg.ElgatoCapture</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Elgato Capture</name>
+  <summary>Low-latency viewer for HDMI capture cards</summary>
+  <description>
+    <p>
+      Pick a resolution and frame rate, press Start, and play. Video is shown with
+      no buffering and audio is passed straight through PipeWire.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.sqrg.ElgatoCapture.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0" date="2026-11-29"/>
+  </releases>
+</component>
