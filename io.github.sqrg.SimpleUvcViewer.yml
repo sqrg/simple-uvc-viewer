@@ -12,6 +12,8 @@ finish-args:
   - --device=all
   # Audio loopback is created through the PulseAudio protocol (pipewire-pulse)
   - --socket=pulseaudio
+  # Screenshots (F12) are saved to ~/Pictures/Screenshots
+  - --filesystem=xdg-pictures/Screenshots:create
 
 modules:
   - name: simple-uvc-viewer

@@ -32,8 +32,15 @@ The GNOME runtime is pulled from Flathub automatically if you don't have it.
   errors out, the video stays open showing *No signal* and reconnects on its own.
 - **Keeps the screen awake** while streaming: controllers don't count as activity, so
   without this the screen would dim or lock mid-game.
-- **Stats overlay** (I): capture fps, display fps, dropped frames, CPU, render path, audio.
-- The last device, mode, audio source and volume are remembered.
+- **Pixel-perfect scaling** (S): besides *Fit* and *Stretch*, scale by whole multiples
+  only, with sharp pixels. 720p on a 1440p screen becomes an exact 2×; when only 1×
+  fits, the picture is shown at its real size with black borders.
+- **Screenshots** (F12): saves the current frame at the capture resolution to
+  `~/Pictures/Screenshots`, without the overlays.
+- **Hide the title bar** (T) in windowed mode; drag the video to move the window.
+  Everything is also in the right-click menu.
+- **Stats overlay** (I): capture fps, display fps, dropped frames, CPU, scaling, render path, audio.
+- The last device, mode, audio source, volume and view options are remembered.
 
 ## Shortcuts (while streaming)
 
@@ -43,6 +50,10 @@ The GNOME runtime is pulled from Flathub automatically if you don't have it.
 | Esc | Leave fullscreen |
 | ↑ ↓ / + − / mouse wheel | Volume ±5% |
 | M | Mute |
+| S | Scaling: Fit → Pixel-perfect → Stretch |
+| T | Hide / show the title bar |
+| F12 | Screenshot |
+| Right-click | Menu |
 | I / F3 | Stats overlay |
 | Backspace | Stop, back to settings |
 | Ctrl+Q | Quit |
@@ -116,6 +127,8 @@ or rebuilds an existing release's bundle if you give it the tag.
 - `simple_uvc_viewer/devices.py` – device & mode discovery (GStreamer device providers)
 - `simple_uvc_viewer/video.py` – the video pipeline
 - `simple_uvc_viewer/audio.py` – audio loopback + volume (`pactl`)
+- `simple_uvc_viewer/view.py` – video widget (scaling) and screenshots
+- `simple_uvc_viewer/scaling.py` – where the video goes in the window
 - `simple_uvc_viewer/window.py` – UI
 - `io.github.sqrg.SimpleUvcViewer.yml` – Flatpak manifest
 

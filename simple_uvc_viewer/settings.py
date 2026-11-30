@@ -9,6 +9,8 @@ import re
 
 from gi.repository import GLib
 
+from . import scaling
+
 DEFAULT_PRESETS = [
     {"name": "Switch", "width": 1920, "height": 1080, "fps": "60/1"},
     {"name": "Steam Deck", "width": 1280, "height": 720, "fps": "60/1"},
@@ -24,6 +26,8 @@ DEFAULTS = {
     "volume": 100,
     "muted": False,
     "show_stats": False,
+    "scaling": "fit",
+    "hide_titlebar": False,
     "presets": DEFAULT_PRESETS,
 }
 
@@ -44,6 +48,8 @@ class Settings(dict):
         except (OSError, ValueError):
             pass
         self["presets"] = [p for p in self["presets"] if _valid_preset(p)]
+        if self["scaling"] not in scaling.MODES:
+            self["scaling"] = DEFAULTS["scaling"]
 
     def find_preset(self, name: str) -> dict | None:
         key = preset_key(name)

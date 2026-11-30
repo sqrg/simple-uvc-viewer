@@ -3,12 +3,13 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from gi.repository import Gdk, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
 
-from . import audio
+from . import audio, scaling
 from .devices import Mode, VideoDevice, list_devices, resolution_label
 from .settings import Settings
 from .video import Capture, CaptureError
+from .view import ScreenshotError, VideoFrame, save_screenshot
 
 VOLUME_STEP = 5
 CURSOR_HIDE_MS = 2000
@@ -19,8 +20,9 @@ FIRST_FRAME_TIMEOUT_S = 3.0
 STALL_TIMEOUT_S = 2.0
 
 SHORTCUTS_HINT = (
-    "F11 / F / double-click: fullscreen  ·  ↑ ↓ / scroll: volume  ·  "
-    "M: mute  ·  I: stats  ·  Backspace: settings"
+    "F11 / F / double-click: fullscreen  ·  ↑ ↓ / scroll: volume  ·  M: mute  ·  "
+    "S: scaling  ·  T: title bar  ·  F12: screenshot  ·  I: stats  ·  "
+    "right-click: menu  ·  Backspace: settings"
 )
 
 
@@ -71,13 +73,16 @@ class MainWindow(Gtk.ApplicationWindow):
         self._signal_lost = False
         self._last_pointer: tuple[float, float] | None = None
         self._stats_prev: tuple[float, float, int] | None = None
+        self._saving_screenshot = False
 
+        self._build_actions()
         self._build_header()
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
                                transition_duration=150)
         self.stack.add_named(self._build_setup_page(), "setup")
         self.stack.add_named(self._build_video_page(), "video")
         self.set_child(self.stack)
+        self.video_frame.set_mode(settings["scaling"])
 
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self._on_key)
@@ -91,12 +96,44 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # ------------------------------------------------------------------ UI --
 
+    def _build_actions(self) -> None:
+        scaling_action = Gio.SimpleAction.new_stateful(
+            "scaling", GLib.VariantType.new("s"), GLib.Variant("s", self.settings["scaling"]))
+        scaling_action.connect("change-state", lambda _a, v: self.set_scaling(v.get_string()))
+        self.add_action(scaling_action)
+
+        titlebar_action = Gio.SimpleAction.new_stateful(
+            "hide-titlebar", None, GLib.Variant("b", bool(self.settings["hide_titlebar"])))
+        titlebar_action.connect("change-state", lambda _a, v: self.set_titlebar_hidden(v.get_boolean()))
+        self.add_action(titlebar_action)
+
+        screenshot_action = Gio.SimpleAction.new("screenshot", None)
+        screenshot_action.connect("activate", lambda *_: self.take_screenshot())
+        self.add_action(screenshot_action)
+
+        # Shortcuts are handled in _on_key (single keys, video page only), so
+        # they're shown in the labels rather than as accelerators.
+        self.view_menu = Gio.Menu()
+        scaling_section = Gio.Menu()
+        for mode in scaling.MODES:
+            scaling_section.append(scaling.LABELS[mode], f"win.scaling::{mode}")
+        self.view_menu.append_section("Scaling (S)", scaling_section)
+        other = Gio.Menu()
+        other.append("Hide Title Bar (T)", "win.hide-titlebar")
+        other.append("Save Screenshot (F12)", "win.screenshot")
+        self.view_menu.append_section(None, other)
+
     def _build_header(self) -> None:
         header = Gtk.HeaderBar()
+        self.header = header
         self.back_button = Gtk.Button(icon_name="go-previous-symbolic",
                                       tooltip_text="Back to settings (Backspace)")
         self.back_button.connect("clicked", lambda *_: self.stop_capture())
         header.pack_start(self.back_button)
+
+        self.view_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=self.view_menu,
+                                          tooltip_text="View", focusable=False)
+        header.pack_end(self.view_button)
 
         self.fullscreen_button = Gtk.Button(icon_name="view-fullscreen-symbolic",
                                             tooltip_text="Fullscreen (F11)")
@@ -203,10 +240,7 @@ class MainWindow(Gtk.ApplicationWindow):
         return scroller
 
     def _build_video_page(self) -> Gtk.Widget:
-        self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN,
-                                   hexpand=True, vexpand=True)
-        offload = Gtk.GraphicsOffload(child=self.picture)
-        offload.set_black_background(True)
+        self.video_frame = VideoFrame()
 
         self.osd_label = Gtk.Label(css_classes=["osd-label"])
         self.osd = Gtk.Revealer(child=self.osd_label, can_target=False,
@@ -232,7 +266,7 @@ class MainWindow(Gtk.ApplicationWindow):
                                      margin_top=12, margin_start=12,
                                      can_target=False, visible=False)
 
-        self.video_area = Gtk.Overlay(child=offload, css_classes=["video-area"])
+        self.video_area = Gtk.Overlay(child=self.video_frame, css_classes=["video-area"])
         self.video_area.add_overlay(self.status_box)
         self.video_area.add_overlay(self.stats_label)
         self.video_area.add_overlay(self.osd)
@@ -240,6 +274,21 @@ class MainWindow(Gtk.ApplicationWindow):
         click = Gtk.GestureClick()
         click.connect("pressed", self._on_video_click)
         self.video_area.add_controller(click)
+
+        # Right-click: same menu as the header button, also usable in
+        # fullscreen or with the title bar hidden.
+        self.context_menu = Gtk.PopoverMenu.new_from_model(self.view_menu)
+        self.context_menu.set_has_arrow(False)
+        self.context_menu.set_halign(Gtk.Align.START)
+        self.context_menu.set_parent(self.video_area)
+        right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        right_click.connect("pressed", self._on_video_right_click)
+        self.video_area.add_controller(right_click)
+
+        # With the title bar hidden, dragging the video moves the window.
+        drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+        drag.connect("drag-update", self._on_video_drag)
+        self.video_area.add_controller(drag)
 
         scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL
                                            | Gtk.EventControllerScrollFlags.DISCRETE)
@@ -474,6 +523,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.volume_box.set_visible(self.loopback is not None)
         self.fullscreen_button.set_visible(True)
         self.stats_button.set_visible(True)
+        self.view_button.set_visible(True)
+        self._update_titlebar()
 
         # Controllers don't count as user activity: without this the screen
         # dims/locks mid-game.
@@ -487,12 +538,13 @@ class MainWindow(Gtk.ApplicationWindow):
         self._schedule_cursor_hide()
 
     def _open_pipeline(self, device: VideoDevice) -> None:
-        capture = Capture(device, self.session.mode, self._on_capture_error)
-        self.picture.set_paintable(capture.paintable)
+        mode = self.session.mode
+        capture = Capture(device, mode, self._on_capture_error)
+        self.video_frame.set_video(capture.paintable, (mode.width, mode.height))
         try:
             capture.start()
         except CaptureError:
-            self.picture.set_paintable(None)
+            self.video_frame.set_video(None, None)
             raise
         self.capture = capture
         self._stats_prev = None
@@ -501,7 +553,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.capture is not None:
             self.capture.stop()
             self.capture = None
-        self.picture.set_paintable(None)
+        self.video_frame.set_video(None, None)
 
     def _start_audio(self) -> bool:
         source = self.session.audio_source if self.session else None
@@ -547,6 +599,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.volume_box.set_visible(False)
         self.fullscreen_button.set_visible(False)
         self.stats_button.set_visible(False)
+        self.view_button.set_visible(False)
+        self._update_titlebar()
 
     def _show_error(self, message: str) -> None:
         self.error_label.set_label(message)
@@ -664,6 +718,7 @@ class MainWindow(Gtk.ApplicationWindow):
         lines.append(("Dropped", str(capture.dropped) if capture else "–"))
         if prev is not None:
             lines.append(("CPU", f"{(cpu - prev[1]) / (now - prev[0]) * 100:.1f}%"))
+        lines.append(("Scaling", self.video_frame.describe()))
         if capture is not None:
             lines.append(("Render", "GPU (GL)" if capture.uses_gl else "CPU conversion"))
         else:
@@ -713,6 +768,80 @@ class MainWindow(Gtk.ApplicationWindow):
         if not self._updating_volume_widgets:
             self.set_volume(round(scale.get_value()))
 
+    # ------------------------------------------------------------- view ----
+
+    def set_scaling(self, mode: str) -> None:
+        if mode not in scaling.MODES:
+            return
+        self.lookup_action("scaling").set_state(GLib.Variant("s", mode))
+        self.settings["scaling"] = mode
+        self.settings.save()
+        self.video_frame.set_mode(mode)
+        self._show_osd(self.video_frame.describe())
+
+    def cycle_scaling(self) -> None:
+        modes = scaling.MODES
+        self.set_scaling(modes[(modes.index(self.video_frame.mode) + 1) % len(modes)])
+
+    def set_titlebar_hidden(self, hidden: bool) -> None:
+        self.lookup_action("hide-titlebar").set_state(GLib.Variant("b", hidden))
+        self.settings["hide_titlebar"] = hidden
+        self.settings.save()
+        self._update_titlebar()
+        if self.stack.get_visible_child_name() == "video" and not self.is_fullscreen():
+            self._show_osd("Title bar hidden · T to show" if hidden else "Title bar shown")
+
+    def _update_titlebar(self) -> None:
+        streaming = self.stack.get_visible_child_name() == "video"
+        self.header.set_visible(not (streaming and self.settings["hide_titlebar"]))
+
+    def take_screenshot(self) -> None:
+        capture = self.capture
+        if capture is None or capture.last_frame_at is None:
+            self._show_osd("No picture to save")
+            return
+        if self._saving_screenshot:
+            return
+        try:
+            save_screenshot(self, capture.paintable, (capture.mode.width, capture.mode.height),
+                            self._on_screenshot_saved)
+        except (ScreenshotError, GLib.Error) as e:
+            self._show_osd(f"Screenshot failed: {e}")
+            return
+        self._saving_screenshot = True
+
+    def _on_screenshot_saved(self, path: str | None, error: str | None) -> None:
+        self._saving_screenshot = False
+        if path is None:
+            self._show_osd(f"Screenshot failed: {error}")
+            return
+        home = GLib.get_home_dir()
+        shown = "~" + path[len(home):] if path.startswith(home + "/") else path
+        self._show_osd(f"Saved {shown}")
+
+    def _on_video_right_click(self, gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.context_menu.set_pointing_to(rect)
+        self.context_menu.popup()
+
+    def _on_video_drag(self, gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
+        if self.header.get_visible() or self.is_fullscreen() or self.is_maximized():
+            return
+        threshold = Gtk.Settings.get_default().get_property("gtk-dnd-drag-threshold")
+        if dx * dx + dy * dy < threshold * threshold:
+            return
+        _ok, x, y = gesture.get_start_point()
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        ok, point = self.video_area.compute_point(self, Graphene.Point().init(x, y))
+        sx, sy = self.get_surface_transform()
+        if ok:
+            self.get_surface().begin_move(gesture.get_device(), gesture.get_current_button(),
+                                          point.x + sx, point.y + sy,
+                                          gesture.get_current_event_time())
+        gesture.reset()
+
     # ------------------------------------------------------------ input ----
 
     def toggle_fullscreen(self) -> None:
@@ -746,6 +875,12 @@ class MainWindow(Gtk.ApplicationWindow):
             self.toggle_mute()
         elif keyval in (Gdk.KEY_i, Gdk.KEY_I, Gdk.KEY_F3):
             self.set_stats_visible(not self.stats_label.get_visible())
+        elif keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self.cycle_scaling()
+        elif keyval in (Gdk.KEY_t, Gdk.KEY_T):
+            self.set_titlebar_hidden(not self.settings["hide_titlebar"])
+        elif keyval == Gdk.KEY_F12:
+            self.take_screenshot()
         elif keyval == Gdk.KEY_BackSpace:
             self.stop_capture()
         else:
