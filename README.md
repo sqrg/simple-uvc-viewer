@@ -106,7 +106,7 @@ Releases are built by GitHub Actions ([release.yml](.github/workflows/release.ym
    git push origin main v1.2.0
    ```
 
-The workflow checks that both version numbers match the tag, builds the Flatpak bundle,
+The workflow runs the tests, checks that both version numbers match the tag, builds the Flatpak bundle,
 and publishes a release with `simple-uvc-viewer.flatpak` attached and notes taken from
 the metainfo entry. Running it by hand from the Actions tab builds without releasing,
 or rebuilds an existing release's bundle if you give it the tag.
