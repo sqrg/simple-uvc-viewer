@@ -39,7 +39,12 @@ The GNOME runtime is pulled from Flathub automatically if you don't have it.
   `~/Pictures/Screenshots`, without the overlays.
 - **Hide the title bar** (T) in windowed mode; drag the video to move the window.
   Everything is also in the right-click menu.
-- **Stats overlay** (I): capture fps, display fps, dropped frames, CPU, scaling, render path, audio.
+- **Stats overlay** (I): capture fps, display fps, dropped frames, CPU, scaling, render path, audio,
+  and a **latency breakdown** (see below).
+- **Allow tearing** (V): in fullscreen, new frames replace the current one immediately instead of
+  waiting for the monitor's next refresh. Lower latency on fixed-refresh monitors, with a visible
+  tear line. Needs a compositor with `wp_tearing_control_v1` (KWin: *Allow tearing in fullscreen
+  apps*, on by default).
 - The last device, mode, audio source, volume and view options are remembered.
 
 ## Shortcuts (while streaming)
@@ -52,6 +57,7 @@ The GNOME runtime is pulled from Flathub automatically if you don't have it.
 | M | Mute |
 | S | Scaling: Fit → Pixel-perfect → Stretch |
 | T | Hide / show the title bar |
+| V | Allow tearing (lower latency) / v-sync |
 | F12 | Screenshot |
 | Right-click | Menu |
 | I / F3 | Stats overlay |
@@ -76,6 +82,62 @@ v4l2src ! video/x-raw,format=NV12,… ! queue max-size-buffers=1 leaky=downstrea
 
 Measured on an Elgato 4K X (RX 6700 XT, KDE Plasma Wayland): 1080p60 → 60 fps @ 8% CPU,
 1440p120 → 120 fps @ 11% CPU.
+
+## Measuring latency
+
+The stats overlay (I) shows, averaged over the last second, how long a frame takes from the moment
+the computer starts receiving it to the moment the compositor puts it on screen:
+
+```
+Latency   8.9 ms avg · 8.7–9.3 · 60 frames
+          USB 6.1 · app 0.4 · GTK 0.3 · compositor 2.1
+```
+
+- **USB**: receiving the frame. The 4K X buffers a whole frame and then sends it in one burst
+  (~3.7 ms at 1080p, ~6.1 ms at 1440p).
+- **app**: GPU upload, colour conversion, hand-off to GTK.
+- **GTK**: waiting for GTK to draw the window and send it to the compositor.
+- **compositor**: until the compositor reports the frame on screen (start of scanout).
+
+Not included: time spent inside the capture card before it starts sending, and the monitor's own
+input lag. With tearing allowed, KWin reports the previous vblank as the presentation time, so
+only the stages up to the commit are shown.
+
+`--latency-log` prints the same numbers once a second (also with the overlay hidden).
+
+What we found on KDE Plasma 6.8 (2560×1440@60 capture):
+
+| Monitor | Host latency (USB → on screen) |
+|---|---|
+| 120 Hz with VRR | ~9 ms |
+| 60 Hz, v-sync | 34–44 ms (GTK waits for a frame callback, then the commit misses a refresh) |
+| 60 Hz, `--gtk-no-vsync` | 14–25 ms |
+| 60 Hz, tearing allowed | ~7 ms up to the commit, then shown immediately |
+
+Filmed end to end at 120 fps (4K X passthrough monitor vs the app, 1080p60 source), which also
+includes the capture card and the monitors: 60 Hz v-sync 50 ms; 60 Hz tearing, 60 Hz without
+waiting for v-sync, and 120 Hz VRR all 33 ms (the camera can't resolve differences under 8 ms).
+
+### Draw without waiting for v-sync
+
+On a 60 Hz monitor, **Draw Without Waiting for V-Sync** in the menu makes GTK draw each frame as
+soon as it arrives instead of waiting for the display. It cut filmed latency about as much as
+tearing does, without tear lines. GTK reads it at startup, so it takes effect the next time the
+app starts. On a VRR monitor it makes no difference.
+
+### Experiments
+
+These are read by GTK at startup, so they're flags (quit the app first; they don't reach an
+instance that's already running):
+
+```sh
+flatpak run io.github.sqrg.SimpleUvcViewer --gtk-no-vsync   # GDK_DEBUG=no-vsync, same as the menu toggle, for this run only
+flatpak run io.github.sqrg.SimpleUvcViewer --no-offload     # GDK_DISABLE=offload
+flatpak run io.github.sqrg.SimpleUvcViewer --latency-log
+```
+
+Not waiting for v-sync (the menu toggle or `--gtk-no-vsync`) also makes GTK animations (page transitions, hover effects) run unthrottled, so
+they briefly use a lot of CPU. Streaming itself stays at one redraw per frame.
 
 ## Build from source
 

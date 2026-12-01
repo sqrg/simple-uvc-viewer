@@ -28,6 +28,8 @@ DEFAULTS = {
     "show_stats": False,
     "scaling": "fit",
     "hide_titlebar": False,
+    "tearing": False,
+    "no_vsync": False,      # GDK_DEBUG=no-vsync, read at startup (see app.py)
     "presets": DEFAULT_PRESETS,
 }
 
