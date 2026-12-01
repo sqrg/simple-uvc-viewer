@@ -5,9 +5,11 @@ from dataclasses import dataclass
 
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
 
-from . import audio, scaling
+from . import audio, latency, scaling
+from .app import active_experiments
 from .devices import Mode, VideoDevice, list_devices, resolution_label
 from .settings import Settings
+from .tearing import TearingControl
 from .video import Capture, CaptureError
 from .view import ScreenshotError, VideoFrame, save_screenshot
 
@@ -21,7 +23,7 @@ STALL_TIMEOUT_S = 2.0
 
 SHORTCUTS_HINT = (
     "F11 / F / double-click: fullscreen  ·  ↑ ↓ / scroll: volume  ·  M: mute  ·  "
-    "S: scaling  ·  T: title bar  ·  F12: screenshot  ·  I: stats  ·  "
+    "S: scaling  ·  T: title bar  ·  V: tearing  ·  F12: screenshot  ·  I: stats  ·  "
     "right-click: menu  ·  Backspace: settings"
 )
 
@@ -74,6 +76,11 @@ class MainWindow(Gtk.ApplicationWindow):
         self._last_pointer: tuple[float, float] | None = None
         self._stats_prev: tuple[float, float, int] | None = None
         self._saving_screenshot = False
+        self.tearing = TearingControl()
+        # Latency measurement (while the stats overlay is shown or --latency-log)
+        self._paint_handler: tuple[Gdk.FrameClock, int] | None = None
+        self._latency_pending: list = []   # frames drawn, waiting for presentation feedback
+        self._latency_frames: list[latency.FrameTimes] = []
 
         self._build_actions()
         self._build_header()
@@ -107,6 +114,16 @@ class MainWindow(Gtk.ApplicationWindow):
         titlebar_action.connect("change-state", lambda _a, v: self.set_titlebar_hidden(v.get_boolean()))
         self.add_action(titlebar_action)
 
+        tearing_action = Gio.SimpleAction.new_stateful(
+            "tearing", None, GLib.Variant("b", bool(self.settings["tearing"])))
+        tearing_action.connect("change-state", lambda _a, v: self.set_tearing(v.get_boolean()))
+        self.add_action(tearing_action)
+
+        no_vsync_action = Gio.SimpleAction.new_stateful(
+            "no-vsync", None, GLib.Variant("b", bool(self.settings["no_vsync"])))
+        no_vsync_action.connect("change-state", lambda _a, v: self.set_no_vsync(v.get_boolean()))
+        self.add_action(no_vsync_action)
+
         screenshot_action = Gio.SimpleAction.new("screenshot", None)
         screenshot_action.connect("activate", lambda *_: self.take_screenshot())
         self.add_action(screenshot_action)
@@ -120,6 +137,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self.view_menu.append_section("Scaling (S)", scaling_section)
         other = Gio.Menu()
         other.append("Hide Title Bar (T)", "win.hide-titlebar")
+        other.append("Allow Tearing, Lower Latency (V)", "win.tearing")
+        other.append("Draw Without Waiting for V-Sync (Restart)", "win.no-vsync")
         other.append("Save Screenshot (F12)", "win.screenshot")
         self.view_menu.append_section(None, other)
 
@@ -525,6 +544,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.stats_button.set_visible(True)
         self.view_button.set_visible(True)
         self._update_titlebar()
+        self._apply_tearing()
 
         # Controllers don't count as user activity: without this the screen
         # dims/locks mid-game.
@@ -547,6 +567,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.video_frame.set_video(None, None)
             raise
         self.capture = capture
+        capture.set_latency_tracking(self._paint_handler is not None)
         self._stats_prev = None
 
     def _close_pipeline(self) -> None:
@@ -573,6 +594,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if timer:
                 GLib.source_remove(timer)
                 setattr(self, attr, 0)
+        self._set_latency_tracking(False)
         self._close_pipeline()
         if self.loopback is not None:
             self.loopback.stop()
@@ -582,6 +604,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._inhibit_cookie = 0
         was_streaming = self.session is not None
         self.session = None
+        self._apply_tearing()
         self._signal_lost = False
         self.status_box.set_visible(False)
         if was_streaming:
@@ -688,13 +711,57 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self.settings["show_stats"] = visible
         self.stats_label.set_visible(visible)
+        self._sync_stats()
+
+    def _sync_stats(self) -> None:
+        """Run the 1 s stats timer, and measure latency, while the overlay or the log needs it."""
         if self._stats_timer:
             GLib.source_remove(self._stats_timer)
             self._stats_timer = 0
-        if visible and self.session is not None:
+        needed = self.session is not None and (
+            self.stats_label.get_visible() or self.get_application().latency_log)
+        self._set_latency_tracking(needed)
+        if needed:
             self._stats_prev = None
             self._update_stats()
             self._stats_timer = GLib.timeout_add(1000, self._update_stats)
+
+    def _set_latency_tracking(self, enabled: bool) -> None:
+        if self.capture is not None:
+            self.capture.set_latency_tracking(enabled)
+        if enabled and self._paint_handler is None:
+            clock = self.get_frame_clock()
+            if clock is not None:
+                self._paint_handler = (clock, clock.connect("after-paint", self._on_after_paint))
+        elif not enabled and self._paint_handler is not None:
+            clock, handler = self._paint_handler
+            clock.disconnect(handler)
+            self._paint_handler = None
+        self._latency_pending = []
+        self._latency_frames = []
+
+    def _on_after_paint(self, clock: Gdk.FrameClock) -> None:
+        # Main thread, once per window redraw: GTK has just committed it.
+        capture = self.capture
+        shown = capture.take_shown_frame() if capture is not None else None
+        if shown is not None:
+            self._latency_pending.append((clock.get_frame_counter(), shown, time.monotonic_ns()))
+        waiting = []
+        for entry in self._latency_pending:
+            counter, (start, dequeued, handed), painted = entry
+            timings = clock.get_timings(counter)
+            if timings is None:
+                continue  # fell out of GTK's short history
+            if not timings.get_complete():
+                waiting.append(entry)
+                continue
+            presented = timings.get_presentation_time() * 1000  # CLOCK_MONOTONIC; 0 = not reported
+            if presented < painted:
+                # Not reported, or (with tearing) the previous vblank's time.
+                presented = None
+            self._latency_frames.append(
+                latency.FrameTimes(start, dequeued, handed, painted, presented))
+        self._latency_pending = waiting
 
     def _update_stats(self) -> bool:
         session, capture = self.session, self.capture
@@ -719,6 +786,20 @@ class MainWindow(Gtk.ApplicationWindow):
         if prev is not None:
             lines.append(("CPU", f"{(cpu - prev[1]) / (now - prev[0]) * 100:.1f}%"))
         lines.append(("Scaling", self.video_frame.describe()))
+        lines.append(("Present", self._present_label()))
+        summary = latency.summarize(self._latency_frames)
+        self._latency_frames = []
+        if summary is not None:
+            total, breakdown = latency.describe(summary)
+            lines += [("Latency", total), ("", breakdown)]
+            if not summary.to_screen:
+                lines.append(("", "compositor: not measurable with tearing"
+                                  if self.tearing.active else "compositor: not reported"))
+        elif capture is not None:
+            lines.append(("Latency", "measuring…"))
+        experiments = active_experiments()
+        if experiments:
+            lines.append(("Experiments", ", ".join(experiments)))
         if capture is not None:
             lines.append(("Render", "GPU (GL)" if capture.uses_gl else "CPU conversion"))
         else:
@@ -729,8 +810,21 @@ class MainWindow(Gtk.ApplicationWindow):
         else:
             lines.append(("Audio", "off"))
         width = max(len(k) for k, _ in lines)
-        self.stats_label.set_label("\n".join(f"{k.ljust(width)}  {v}" for k, v in lines))
+        if self.stats_label.get_visible():
+            self.stats_label.set_label("\n".join(f"{k.ljust(width)}  {v}" for k, v in lines))
+        if summary is not None and self.get_application().latency_log:
+            screen = "fullscreen" if self.is_fullscreen() else "windowed"
+            print(f"latency {total} | {breakdown} | {self._present_label()} | {screen} | "
+                  f"{mode.width}x{mode.height}@{mode.fps_label}"
+                  + (f" | {', '.join(experiments)}" if experiments else ""), flush=True)
         return GLib.SOURCE_CONTINUE
+
+    def _present_label(self) -> str:
+        if not self.settings["tearing"]:
+            return "v-sync"
+        if self.tearing.active:
+            return "tearing allowed" + ("" if self.is_fullscreen() else " (only in fullscreen)")
+        return f"v-sync · tearing: {self.tearing.error or 'not applied'}"
 
     # ----------------------------------------------------------- volume ----
 
@@ -790,6 +884,41 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_titlebar()
         if self.stack.get_visible_child_name() == "video" and not self.is_fullscreen():
             self._show_osd("Title bar hidden · T to show" if hidden else "Title bar shown")
+
+    def set_tearing(self, allow: bool) -> None:
+        self.lookup_action("tearing").set_state(GLib.Variant("b", allow))
+        self.settings["tearing"] = allow
+        self.settings.save()
+        applied = self._apply_tearing()
+        if self.session is None:
+            return
+        if not allow:
+            self._show_osd("V-sync on")
+        elif applied:
+            self._show_osd("Tearing allowed" + ("" if self.is_fullscreen()
+                                                else " · takes effect in fullscreen"))
+        else:
+            self._show_osd(f"Can't allow tearing: {self.tearing.error}")
+
+    def set_no_vsync(self, enabled: bool) -> None:
+        """GTK reads this at startup, so it's saved for the next launch."""
+        self.lookup_action("no-vsync").set_state(GLib.Variant("b", enabled))
+        self.settings["no_vsync"] = enabled
+        self.settings.save()
+        if enabled == ("gtk-no-vsync" in active_experiments()):
+            self._show_osd("Drawing without waiting for v-sync" if enabled
+                           else "Drawing in step with v-sync")
+        else:
+            self._show_osd("Restart the app to apply")
+
+    def _apply_tearing(self) -> bool:
+        """Tearing only while streaming; the settings page keeps v-sync."""
+        applied = self.tearing.set(self, bool(self.settings["tearing"]) and self.session is not None)
+        # Frame callbacks come back immediately with tearing, so GTK animations
+        # would redraw thousands of times a second: show the OSD without one.
+        self.osd.set_transition_type(Gtk.RevealerTransitionType.NONE if self.tearing.active
+                                     else Gtk.RevealerTransitionType.CROSSFADE)
+        return applied
 
     def _update_titlebar(self) -> None:
         streaming = self.stack.get_visible_child_name() == "video"
@@ -879,6 +1008,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self.cycle_scaling()
         elif keyval in (Gdk.KEY_t, Gdk.KEY_T):
             self.set_titlebar_hidden(not self.settings["hide_titlebar"])
+        elif keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            self.set_tearing(not self.settings["tearing"])
         elif keyval == Gdk.KEY_F12:
             self.take_screenshot()
         elif keyval == Gdk.KEY_BackSpace:
